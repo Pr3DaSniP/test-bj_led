@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Contrôle LED</title>
+<style>
+  :root { --bg:#f6f5f2; --fg:#1d1d1f; --card:#fff; --line:#dcdad4; --accent:#2f6fed; --off:#3a3a40; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#17181b; --fg:#ececee; --card:#222428; --line:#363840; --accent:#6b9bff; --off:#4a4c55; } }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px 16px; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui, sans-serif; display:flex; justify-content:center; }
+  main { width:100%; max-width:420px; display:grid; gap:16px; }
+  h1 { font-size:1.4rem; margin:0; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; display:grid; gap:12px; }
+  button { font:inherit; border:0; border-radius:10px; padding:14px; cursor:pointer; color:#fff; background:var(--accent); }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  button.off { background:var(--off); }
+  button:focus-visible, input:focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  label { display:grid; gap:6px; font-size:.95rem; }
+  input[type=color] { width:100%; height:48px; border:1px solid var(--line); border-radius:10px; background:none; padding:2px; }
+  input[type=range] { width:100%; }
+  #status { font-size:.95rem; }
+  details { font-size:.85rem; }
+  pre { margin:8px 0 0; white-space:pre-wrap; word-break:break-all; max-height:180px; overflow:auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Contrôle de la LED</h1>
+
+  <section class="card">
+    <button id="connect">Se connecter à la LED</button>
+    <div id="status" role="status">Non connecté. Utilise Chrome ou Edge, et ferme l’appli Mohuan sur le téléphone.</div>
+    <label style="display:flex;gap:8px;align-items:center">
+      <input type="checkbox" id="all"> Afficher tous les appareils Bluetooth (si la LED n’apparaît pas)
+    </label>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <button id="on" disabled>Allumer</button>
+      <button id="off" class="off" disabled>Éteindre</button>
+    </div>
+    <label>Couleur
+      <input type="color" id="color" value="#ff0000" disabled>
+    </label>
+    <label>Luminosité
+      <input type="range" id="bright" min="5" max="100" value="100" disabled>
+    </label>
+  </section>
+
+  <details class="card">
+    <summary>Détails techniques</summary>
+    <pre id="log"></pre>
+  </details>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const base = n => `0000${n}-0000-1000-8000-00805f9b34fb`;
+const SERVICES = [base('ee00'), base('ffe0'), base('fff0'), base('ffd0'), base('ae00')];
+
+let device = null, char = null;
+
+function log(msg) { $('log').textContent += msg + '\n'; }
+function setStatus(msg) { $('status').textContent = msg; }
+function setEnabled(on) {
+  ['on', 'off', 'color', 'bright'].forEach(id => $(id).disabled = !on);
+}
+
+async function findCharacteristic(server) {
+  const services = await server.getPrimaryServices();
+  let writable = [];
+  for (const s of services) {
+    const chars = await s.getCharacteristics();
+    for (const c of chars) {
+      const p = c.properties;
+      log(`${s.uuid}  ${c.uuid}  write=${p.write} writeNoResp=${p.writeWithoutResponse}`);
+      if (p.write || p.writeWithoutResponse) writable.push(c);
+    }
+  }
+  return writable.find(c => c.uuid === base('ee01'))
+      || writable.find(c => c.uuid.startsWith('0000ee02'))
+      || writable[0] || null;
+}
+
+async function open() {
+  const server = await device.gatt.connect();
+  char = await findCharacteristic(server);
+  if (!char) throw new Error('Aucune caractéristique d’écriture trouvée.');
+  log('Caractéristique utilisée : ' + char.uuid);
+  setEnabled(true);
+  setStatus('Connecté à ' + (device.name || 'la LED') + '.');
+}
+
+async function connect() {
+  try {
+    if (!navigator.bluetooth) { setStatus('Ce navigateur ne gère pas le Bluetooth web. Utilise Chrome ou Edge.'); return; }
+    setStatus('Recherche en cours…');
+    const opts = $('all').checked
+      ? { acceptAllDevices: true, optionalServices: SERVICES }
+      : { filters: [{ namePrefix: 'BJ_LED' }], optionalServices: SERVICES };
+    device = await navigator.bluetooth.requestDevice(opts);
+    device.addEventListener('gattserverdisconnected', () => {
+      setEnabled(false); setStatus('Déconnecté. Clique sur « Se connecter à la LED ».');
+    });
+    await open();
+  } catch (e) {
+    setEnabled(false);
+    setStatus(e.name === 'NotFoundError' ? 'Aucun appareil choisi.' : 'Échec de connexion : ' + e.message);
+    log(String(e));
+  }
+}
+
+async function send(bytes) {
+  try {
+    if (!device.gatt.connected) await open();
+    const data = new Uint8Array(bytes);
+    if (char.properties.writeWithoutResponse) await char.writeValueWithoutResponse(data);
+    else await char.writeValue(data);
+  } catch (e) {
+    setStatus('Commande impossible : ' + e.message);
+    log(String(e));
+  }
+}
+
+function sendColor() {
+  const hex = $('color').value;
+  const k = $('bright').value / 100;
+  const [r, g, b] = [1, 3, 5].map(i => Math.round(parseInt(hex.slice(i, i + 2), 16) * k));
+  send([0x69, 0x96, 0x05, 0x02, r, g, b]);
+}
+
+$('connect').addEventListener('click', connect);
+$('on').addEventListener('click', () => send([0x69, 0x96, 0x06, 0x01, 0x01]));
+$('off').addEventListener('click', () => send([0x69, 0x96, 0x02, 0x01, 0x00]));
+$('color').addEventListener('change', sendColor);
+$('bright').addEventListener('change', sendColor);
+</script>
+</body>
+</html>
